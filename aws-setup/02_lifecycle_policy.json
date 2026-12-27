@@ -1,10 +1,10 @@
 {
     "Rules": [
         {
-            "ID": "ExpireIncrementalsAfter180Days",
+            "ID": "ExpireIncrementalsAfter400Days",
             "Status": "Enabled",
             "Filter": {"Prefix": "incremental/"},
-            "Expiration": {"Days": 180}
+            "Expiration": {"Days": 400}
         },
         {
             "ID": "AbortIncompleteMultipartUploads",

@@ -26,3 +26,7 @@ LOCK=/tmp/immich-backup.lock
 
 # Incremental: every Sunday at 03:00 local.
 0 3 * * 0   /usr/bin/flock -n $LOCK /opt/immich-backup-s3/scripts/backup_incremental.sh >> $LOG 2>&1
+
+# Every hour: finish a backup that was cut short (network outage, reboot).
+# No-op when nothing is pending.
+17 * * * *  /usr/bin/flock -n $LOCK /opt/immich-backup-s3/scripts/backup_resume.sh      >> $LOG 2>&1

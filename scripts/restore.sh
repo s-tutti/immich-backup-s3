@@ -66,20 +66,12 @@ cmd_list() {
     aws s3 ls "s3://${S3_BUCKET}/incremental/" --profile "$AWS_PROFILE" || true
 }
 
-# Echo: latest full timestamp on first line, all newer incremental timestamps
-# on subsequent lines (chronological). ISO 8601 timestamps sort lexically.
+# Echo: latest complete full on first line, all newer complete incrementals on
+# subsequent lines. A backup without a manifest, or whose parts do not match it,
+# is skipped with a warning on stderr.
 discover_latest_chain() {
-    local latest_full
-    latest_full=$(aws s3 ls "s3://$S3_BUCKET/full/" --profile "$AWS_PROFILE" \
-        | awk '{print $2}' | sed 's|/$||' | grep -v '^$' | sort | tail -1)
-    if [[ -z "$latest_full" ]]; then
-        echo "ERROR: no full backup found in s3://$S3_BUCKET/full/" >&2
-        return 1
-    fi
-    echo "$latest_full"
-    aws s3 ls "s3://$S3_BUCKET/incremental/" --profile "$AWS_PROFILE" \
-        | awk '{print $2}' | sed 's|/$||' | grep -v '^$' | sort \
-        | awk -v f="$latest_full" '$0 > f'
+    S3_BUCKET="$S3_BUCKET" AWS_PROFILE="$AWS_PROFILE" \
+        python3 "$SCRIPT_DIR/backup.py" chain
 }
 
 # Resolve args: 0 args → discover latest chain; otherwise args as-is.
@@ -187,7 +179,7 @@ cmd_extract() {
             --recursive --force-glacier-transfer --profile "$AWS_PROFILE"
     done
 
-    # The backup writer concatenates two tar archives per backup (media + db/config),
+    # Each part is its own tar (before 2026-12: one split stream + a second tar),
     # so we need -i (--ignore-zeros) to read past the inter-archive zero blocks.
     echo "==> Extract full"
     cat "${RESTORE_DIR}/full_${full}"/part_* \

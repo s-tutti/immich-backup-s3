@@ -217,7 +217,7 @@ AWS_ACCESS_KEY_ID=AKIA... AWS_SECRET_ACCESS_KEY=... ./aws-setup/00_bootstrap_ci.
 # 1. S3 バケット作成 + パブリックアクセス全ブロック + SSE-S3
 ./aws-setup/01_create_bucket.sh
 
-# 2. ライフサイクル: incremental 180日自動削除 + 不完全マルチパート 7日破棄
+# 2. ライフサイクル: incremental 400日自動削除 + 不完全マルチパート 7日破棄
 ./aws-setup/02_apply_lifecycle.sh
 
 # 3. バックアップ用 IAM ロール作成（権限は最小）
@@ -382,14 +382,18 @@ cron は **5. cron 登録** ですでに登録済みのはず。`/opt/immich-bac
 ## 運用メモ
 
 - **死活監視**: 毎日 04:00 UTC（13:00 JST）に Lambda が S3 をチェック。最新フル/差分が閾値（フル 200日 / 差分 8日）を超えていれば Slack に :rotating_light: を投げる。閾値は Lambda の環境変数 `FULL_MAX_AGE_DAYS` / `INCREMENTAL_MAX_AGE_DAYS` で変更可。**Slack 通知は ALERT 時のみ。ただし月曜は週次サマリとして OK 時も投稿する**（バックアップは日曜実行なので、月曜の通知が直近の生存確認になる。火〜土はサイレント実行で Lambda / Scheduler 自体の死活確認のみ）。
-- **バックアップ通知**: 各バックアップスクリプトが完了/失敗時に Slack へ通知（バックアップサーバー由来）。SUCCESS 通知の Slack 投稿は `|| true` で握りつぶしているので、Slack 側の一時障害が「バックアップ失敗」扱いにならない（データは S3 まで届いている）。
+- **バックアップ通知**: 各バックアップスクリプトが完了/失敗時に Slack へ通知（バックアップサーバー由来）。Slack 投稿の失敗はログに残すだけなので、Slack 側の一時障害が「バックアップ失敗」扱いにならない（データは S3 まで届いている）。
 - **並行実行ガード**: cron 側で `flock -n /tmp/immich-backup.lock` を被せている。`1/1` か `7/1` が日曜になると full と incremental が同時刻に走るが、その場合は full が先にロックを取り、その回の incremental は何もせず終了する（意図通り）。
 - **クライアント証明書の自動更新**: `cron/immich-cert-renew.crontab` を root の crontab に登録すると、毎月 1 日 04:00 に `scripts/renew_client_cert.sh` が走り、IAM Roles Anywhere 用クライアント証明書の残日数を点検する。60 日以下なら同じ CA（`/etc/aws/ca-*.pem`）で再発行（既定 730 日有効）+ Slack に :sparkles:。Trust Anchor は CA に紐付くので AWS 側の再登録は不要。失敗時は :rotating_light:。手動で試したい時は `sudo FORCE=1 /opt/immich-backup-s3/scripts/renew_client_cert.sh`。
-- **証明書失効時の検知経路**: 万一更新を逃して失効した場合でも、次回 cron でバックアップが走った時に `aws s3 cp` が認証失敗 → スクリプト内 `trap on_error` が Slack に FAILED を投げる（webhook は AWS 認証を使わないので機能する）。さらに 8 日以内に Lambda 監視も :rotating_light: を出す。
-- **旧フル削除**: フル成功後に `cleanup_old_full.sh` が `manifest.json` の LastModified を見て **190日以上経過したフル prefix** を削除（Glacier Deep Archive 最低保存期間 180日 + 10日バッファ）。
+- **証明書失効時の検知経路**: 万一更新を逃して失効した場合でも、次回 cron でバックアップが走った時に `aws s3 cp` が認証失敗 → `backup.py` が Slack に FAILED を投げる（webhook は AWS 認証を使わないので機能する）。さらに 8 日以内に Lambda 監視も :rotating_light: を出す。
+- **仕組み（2026-12 改訂）**: 本体は `scripts/backup.py`。ファイルを約 5 GiB ごとの独立した tar（`part_00000`…）に分けて送り、進捗を `$SNAPSHOT_DIR/ledger.sqlite` に記録する。中断しても送信済みの part はやり直さない。毎時の `backup_resume.sh` が未完了の回を続きから再開する（中断がなければ何もしない）。`manifest.json` は S3 上の全 part の個数とサイズを照合した後、最後に書く。**manifest がない回は未完了**。
+- **差分の判定**: 台帳にない（パス・サイズ・mtime が一致しない）ファイルを送る。Immich は mtime を撮影日時にするため、以前の `find -newer` では後からアップロードした写真が漏れていた。台帳が無いときの差分は自動でフルになる。
+- **フルの間隔**: 直近 30 日以内にフルが完了していれば、`backup_full.sh` は差分を実行する（`FORCE_FULL=1` で強制）。
+- **旧フル削除**: 既定では**削除しない**。`.env` に `export AUTO_DELETE_OLD_FULLS=1` を入れると、新しいフルの照合後に、manifest のある `RETENTION_DAYS`（190日）超の旧フルを削除する。復元テストに通ってから有効にすること。manifest のない旧フルは自動では消さない。
+- **追加の設定（任意、`.env`）**: `PART_SIZE_MB`（既定 5120）、`NETWORK_PATIENCE_HOURS`（既定 12。1 回の送信をあきらめるまでの時間）、`MIN_FULL_INTERVAL_DAYS`（既定 30）。旧版の `CHUNK_SIZE_MB` と `PARALLEL` は使わない。
+- **テスト**: `python3 -m unittest discover -s tests -v`（偽の aws / docker を使うので AWS には触れない）。
 - **不完全マルチパート**: ライフサイクルで 7 日後に自動破棄（課金事故防止）。
 - **整合性**: バックアップ間で DB と メディアが完全に同期しているわけではない（孤児ファイル可能性）。許容方針。
-- **スナップショット保護**: `snapshot.snar` を失うと差分連鎖が壊れるので、毎バックアップ後に `.bak` をローカルに作っている。
 - **journald の上限**: GitHub Actions self-hosted runner や cert renew 等のログは systemd-journald に流れる。デフォルトは無制限なので、初期セットアップで `sudo journalctl --vacuum-size=1G` 程度に絞っておくか、`/etc/systemd/journald.conf` に `SystemMaxUse=1G` を設定しておくとディスクを食い潰さない。`journalctl --disk-usage` で現状確認できる。
 
 ## リストア
@@ -549,12 +553,12 @@ sudo docker compose logs -f immich-server | head -50   # 起動ログを確認
 
 `http://<server>:2283` でアクセスして、復元前と同じユーザー ID / パスワードでログインできれば成功（DB がちゃんと復元されてる証拠）。
 
-#### 6. （任意）バックアップ用 marker と snapshot をリセット
+#### 6. （任意）バックアップの台帳を作り直す
 
-復元直後は live と marker のタイムスタンプがずれている。次回 cron 差分が走るときに「全データが新しい扱い」になって巨大な差分が出るのを避けたければ：
+復元した環境には台帳（`ledger.sqlite`）がないので、次回の差分は自動でフルになる。先に済ませておくなら：
 
 ```bash
-# 復元直後にフルバックアップを 1 回手動で取って、marker を最新化
+# 復元直後にフルバックアップを 1 回手動で取って、台帳を作る
 sudo -u immich -H /opt/immich-backup-s3/scripts/backup_full.sh
 ```
 
@@ -1116,10 +1120,10 @@ S3 上の取り出し結果（"ongoing-request=false" 状態）は `restore.sh r
 
 ### Phase 8: マーカー無事確認
 
-ドリルの restore は marker ファイルに触らない設計なので、次回 cron 差分には影響なし。念のため：
+ドリルの restore は台帳に触らない設計なので、次回 cron 差分には影響なし。念のため：
 
 ```bash
-sudo ls -la /mnt/hdd1/.backup_state/last_backup_time
+sudo ls -la /mnt/hdd1/.backup_state/ledger.sqlite
 # mtime が Phase 1 の最後の差分（INC2）の時刻と一致していれば OK
 ```
 
@@ -1131,7 +1135,7 @@ sudo ls -la /mnt/hdd1/.backup_state/last_backup_time
 | Phase 4 で `ongoing-request="true"` のまま 48h+ | AWS の遅延。普通もう少し待てば終わる。Standard ($0.02/GB) に切り替えて再リクエストする手も |
 | Phase 5 で `tar: Unexpected EOF` | チャンクの欠落 / ダウンロード破損。`/mnt/hdd1/drill_staging/` 配下のサイズが S3 上の sum と合うか確認 |
 | Phase 6-a でファイル数がドリル前と全然違う | 差分の concat 解釈失敗。`tar -i` フラグが付いているか `restore.sh` を確認 |
-| Phase 6-b で sha256 mismatch | 差分のファイル選別に問題。`find -newer` の判定がずれている可能性 |
+| Phase 6-b で sha256 mismatch | 差分のファイル選別に問題。台帳の判定（パス・サイズ・mtime）を確認 |
 
 検出されたら GitHub Issue にして調査。
 
@@ -1142,6 +1146,6 @@ sudo ls -la /mnt/hdd1/.backup_state/last_backup_time
 ## トラブルシュート
 
 - `aws s3 ls` が `Unable to locate credentials` を返す → `aws_signing_helper` のパス、cert/key の権限、`.env` の ARN を確認
-- 差分バックアップで `snapshot file missing` → 直前にフルが走っていない。`backup_full.sh` を先に
+- 差分のはずがフルになった → 台帳 `ledger.sqlite` に完了したフルがない（初回・台帳の消失）。そのまま完走させてよい
 - Lambda が Slack に流れない → CloudWatch Logs `/aws/lambda/ImmichBackupMonitor` を確認
-- Glacier Deep Archive 早期削除課金が出た → `cleanup_old_full.sh` が 180 日未満を削除している。`RETENTION_DAYS` を確認
+- Glacier Deep Archive 早期削除課金が出た → 旧フル削除が 180 日未満を削除している。`RETENTION_DAYS` を確認

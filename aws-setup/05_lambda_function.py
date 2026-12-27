@@ -7,6 +7,8 @@ Env vars (set on the Lambda configuration):
     BUCKET             - S3 bucket containing full/* and incremental/*
 
 Threshold logic:
+    - Only complete backups count: manifest.json (written last, after every part
+      was verified) plus an unbroken part_000.. sequence.
     - Full backup must exist within FULL_MAX_AGE_DAYS (default 200d).
     - Incremental backup must exist within INCREMENTAL_MAX_AGE_DAYS (default 8d).
 """
@@ -34,8 +36,18 @@ def list_all(prefix):
     return objs
 
 
-def latest_lastmod(objs):
-    return max((o["LastModified"] for o in objs), default=None)
+def is_complete(group):
+    names = [o["Key"].rsplit("/", 1)[-1] for o in group]
+    parts = sorted(int(n[5:]) for n in names if n.startswith("part_"))
+    return "manifest.json" in names and bool(parts) and parts == list(range(len(parts)))
+
+
+def latest_complete(objs):
+    return max(
+        (max(o["LastModified"] for o in g)
+         for g in group_by_date(objs).values() if is_complete(g)),
+        default=None,
+    )
 
 
 def group_by_date(objs):
@@ -66,6 +78,7 @@ def format_inventory(full_objs, inc_objs):
             lines.append(
                 f"  {date_key} : {len(parts_only):>3d} parts, "
                 f"{total / 1e9:6.1f} GB, {latest:%Y-%m-%d %H:%M UTC}"
+                f"{'' if is_complete(g) else '  << INCOMPLETE'}"
             )
     return "\n".join(lines)
 
@@ -87,18 +100,18 @@ def lambda_handler(event, context):
     full_objs = list_all("full/")
     inc_objs = list_all("incremental/")
 
-    full_latest = latest_lastmod(full_objs)
-    inc_latest = latest_lastmod(inc_objs)
+    full_latest = latest_complete(full_objs)
+    inc_latest = latest_complete(inc_objs)
 
     full_age = (now - full_latest).days if full_latest else None
     inc_age = (now - inc_latest).days if inc_latest else None
 
     issues = []
     if full_age is None:
-        issues.append("No full backup found in S3.")
+        issues.append("No complete full backup found in S3.")
     elif full_age > FULL_MAX_AGE_DAYS:
         issues.append(
-            f"Latest full backup is {full_age}d old "
+            f"Latest complete full backup is {full_age}d old "
             f"(threshold: {FULL_MAX_AGE_DAYS}d)."
         )
     if inc_age is None:

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Apply lifecycle rules: incremental 180-day expiry + abort incomplete multipart.
+# Apply lifecycle rules: incremental 400-day expiry + abort incomplete multipart.
 set -euo pipefail
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
