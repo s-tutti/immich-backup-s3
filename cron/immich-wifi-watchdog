@@ -1,0 +1,13 @@
+# Wi-Fi hang recovery (see scripts/wifi_watchdog.sh). Runs as root.
+#
+# This is an /etc/cron.d file (note the user column), NOT a crontab:
+# `crontab -u root <file>` would replace the cert-renew entry.
+# Install with:
+#   sudo install -m 0644 -o root -g root /opt/immich-backup-s3/cron/immich-wifi-watchdog /etc/cron.d/
+# Disable with:
+#   sudo rm /etc/cron.d/immich-wifi-watchdog
+
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+*/2 * * * * root /opt/immich-backup-s3/scripts/wifi_watchdog.sh >> /var/log/immich-backup.log 2>&1

@@ -462,18 +462,23 @@ class Backup:
                 command = "incremental"
         self.execute(self.plan(command), command)
 
-    def should_report(self, message):
-        """The hourly resume must not post the same failure every hour."""
+    def report_failure(self, command, message):
+        """Post to Slack, but not the same failure every hour (hourly resume).
+
+        Recorded only once Slack has accepted it: a network outage breaks the
+        upload and the notification alike, and the next run must try again.
+        """
         digest = re.sub(r"\d+", "", message)[:200]
         row = self.db.execute("SELECT v FROM meta WHERE k='last_failure'").fetchone()
         if row:
             when, old = json.loads(row[0])
             if old == digest and time.time() - when < 20 * 3600:
-                return False
-        with self.db:
-            self.db.execute("INSERT OR REPLACE INTO meta VALUES('last_failure',?)",
-                            (json.dumps([time.time(), digest]),))
-        return True
+                return
+        if notify(command, "-", 0, "FAILED", message[:600] +
+                  "\nProgress is saved; the hourly resume continues from here."):
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES('last_failure',?)",
+                                (json.dumps([time.time(), digest]),))
 
 
 def parents(path):
@@ -482,15 +487,17 @@ def parents(path):
 
 
 def notify(kind, date, parts, status, detail):
+    """Return whether Slack accepted the message."""
     for attempt in range(5):
         if attempt:
             time.sleep(number("BACKOFF_BASE_SEC", 30))
         p = subprocess.run([str(SCRIPT_DIR / "notify_slack.sh"), kind, date, str(parts),
                             status, detail], capture_output=True)
         if p.returncode == 0:
-            return
+            return True
     # The daily Lambda check still catches a missing backup.
     log(f"Slack notification failed: {p.stderr.decode(errors='replace')[-200:]}")
+    return False
 
 
 def print_chain():
@@ -534,9 +541,10 @@ def main():
         log(f"FAILED {message}")
         # Without the HDD there is no state to resume; the scheduled full and
         # incremental runs report that, the hourly resume stays quiet.
-        if backup.should_report(message) if backup else command != "resume":
-            hint = "\nProgress is saved; the hourly resume continues from here." if backup else ""
-            notify(command, "-", 0, "FAILED", message[:600] + hint)
+        if backup:
+            backup.report_failure(command, message)
+        elif command != "resume":
+            notify(command, "-", 0, "FAILED", message[:600])
         sys.exit(1)
 
 

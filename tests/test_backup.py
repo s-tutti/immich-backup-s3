@@ -71,7 +71,7 @@ class BackupTest(unittest.TestCase):
         # A copy of scripts/, with Slack replaced by a file.
         shutil.copytree(REPO / "scripts", self.t / "app/scripts")
         self.script(self.t / "app/scripts/notify_slack.sh",
-                    '#!/bin/bash\nprintf "%s|" "$@" >> "$FAKE_S3/../slack"; echo >> "$FAKE_S3/../slack"\n')
+                    '#!/bin/bash\n[[ -e "$FAKE_S3/../slackdown" ]] && exit 6\nprintf "%s|" "$@" >> "$FAKE_S3/../slack"; echo >> "$FAKE_S3/../slack"\n')
         self.script(self.t / "bin/aws", FAKE_AWS)
         self.script(self.t / "bin/docker", FAKE_DOCKER)
         (self.t / "compose/docker-compose.yml").write_text("services: {}\n")
@@ -169,6 +169,16 @@ class BackupTest(unittest.TestCase):
         self.run_backup("incremental")
         self.restore()
         self.assert_restored()
+
+    def test_failure_notice_is_retried_until_slack_accepts_it(self):
+        self.fail("part_00002 always")
+        (self.t / "slackdown").touch()       # the outage hits Slack as well
+        self.run_backup("full", ok=False)
+        self.assertEqual(self.slack(), "")
+        (self.t / "slackdown").unlink()
+        self.run_backup("resume", ok=False)
+        self.run_backup("resume", ok=False)
+        self.assertEqual(self.slack().count("FAILED"), 1)
 
     def test_failed_incremental_is_not_lost(self):
         self.run_backup("full")

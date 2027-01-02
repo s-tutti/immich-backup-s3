@@ -290,6 +290,20 @@ sudo crontab -u root -l   # 確認
 
 毎月 1 日 04:00 に `scripts/renew_client_cert.sh` が走り、残 60 日以下なら同じ CA で再発行 + Slack に :sparkles:。動作確認は `sudo FORCE=1 /opt/immich-backup-s3/scripts/renew_client_cert.sh` で。
 
+Wi-Fi 接続のサーバーでは、Wi-Fi が固まったときの自動復旧も登録する（有線なら不要）。`crontab -u root <file>` は上の証明書更新の登録を上書きしてしまうので、`/etc/cron.d` に置く：
+
+```bash
+sudo install -m 0644 -o root -g root \
+    /opt/immich-backup-s3/cron/immich-wifi-watchdog /etc/cron.d/
+```
+
+あわせて Wi-Fi の省電力を切る（固まる原因の候補。接続名は `nmcli connection show` で確認）：
+
+```bash
+sudo nmcli connection modify <接続名> 802-11-wireless.powersave 2
+sudo nmcli connection up <接続名>   # 数秒切断される
+```
+
 ### 6. (任意) GitHub Actions 自動デプロイを有効化
 
 self-hosted runner を同じ Ubuntu サーバーに置いて、main 更新を自動で `/opt/immich-backup-s3/` に同期 + AWS リソース更新まで一気通貫にできる。`scripts/` や `aws-setup/` の改変を `git push` だけで反映できるようになる。
@@ -384,6 +398,7 @@ cron は **5. cron 登録** ですでに登録済みのはず。`/opt/immich-bac
 - **死活監視**: 毎日 04:00 UTC（13:00 JST）に Lambda が S3 をチェック。最新フル/差分が閾値（フル 200日 / 差分 8日）を超えていれば Slack に :rotating_light: を投げる。閾値は Lambda の環境変数 `FULL_MAX_AGE_DAYS` / `INCREMENTAL_MAX_AGE_DAYS` で変更可。**Slack 通知は ALERT 時のみ。ただし月曜は週次サマリとして OK 時も投稿する**（バックアップは日曜実行なので、月曜の通知が直近の生存確認になる。火〜土はサイレント実行で Lambda / Scheduler 自体の死活確認のみ）。
 - **バックアップ通知**: 各バックアップスクリプトが完了/失敗時に Slack へ通知（バックアップサーバー由来）。Slack 投稿の失敗はログに残すだけなので、Slack 側の一時障害が「バックアップ失敗」扱いにならない（データは S3 まで届いている）。
 - **並行実行ガード**: cron 側で `flock -n /tmp/immich-backup.lock` を被せている。`1/1` か `7/1` が日曜になると full と incremental が同時刻に走るが、その場合は full が先にロックを取り、その回の incremental は何もせず終了する（意図通り）。
+- **Wi-Fi の自動復旧**: `scripts/wifi_watchdog.sh` が 2 分ごとに回線を確認する。5 分切れていたら Wi-Fi ドライバ（`mwifiex_pcie`）を読み込み直し、ルーターに 30 分届かなければ再起動する（24 時間に最大 2 回）。ルーターには届く場合（プロバイダ側の障害）は再起動しない。復旧後に経過を Slack へ投稿する。無効化は `sudo rm /etc/cron.d/immich-wifi-watchdog`。
 - **クライアント証明書の自動更新**: `cron/immich-cert-renew.crontab` を root の crontab に登録すると、毎月 1 日 04:00 に `scripts/renew_client_cert.sh` が走り、IAM Roles Anywhere 用クライアント証明書の残日数を点検する。60 日以下なら同じ CA（`/etc/aws/ca-*.pem`）で再発行（既定 730 日有効）+ Slack に :sparkles:。Trust Anchor は CA に紐付くので AWS 側の再登録は不要。失敗時は :rotating_light:。手動で試したい時は `sudo FORCE=1 /opt/immich-backup-s3/scripts/renew_client_cert.sh`。
 - **証明書失効時の検知経路**: 万一更新を逃して失効した場合でも、次回 cron でバックアップが走った時に `aws s3 cp` が認証失敗 → `backup.py` が Slack に FAILED を投げる（webhook は AWS 認証を使わないので機能する）。さらに 8 日以内に Lambda 監視も :rotating_light: を出す。
 - **仕組み（2026-12 改訂）**: 本体は `scripts/backup.py`。ファイルを約 5 GiB ごとの独立した tar（`part_00000`…）に分けて送り、進捗を `$SNAPSHOT_DIR/ledger.sqlite` に記録する。中断しても送信済みの part はやり直さない。毎時の `backup_resume.sh` が未完了の回を続きから再開する（中断がなければ何もしない）。`manifest.json` は S3 上の全 part の個数とサイズを照合した後、最後に書く。**manifest がない回は未完了**。
